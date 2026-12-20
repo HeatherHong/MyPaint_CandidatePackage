@@ -4,7 +4,7 @@ MFC 대화 상자 기반으로 만든 Windows 그림판입니다.
 기본 그림판 기능에 **대칭 그리기(좌우 · 상하 · 4방향 · 8방향 만화경)** 와 **레이어**를 더했고,
 따뜻한 **크림 테마 UI**(캡슐 모양 버튼, 원형 팔레트, 원형 색상환, 종이 카드 모양 캔버스)로 꾸몄습니다.
 
-![screenshot](docs/screenshot.png) <!-- TODO: 실행 화면 캡처를 docs/screenshot.png 로 넣기 -->
+![screenshot](docs/screenshot.png)
 
 ## 빌드 및 실행
 
