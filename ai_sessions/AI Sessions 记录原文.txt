@@ -1,0 +1,992 @@
+生成失败：当前项目的 Restore 成功，但 Rebuild 未通过。
+根因
+•	  使用了 v143（Visual Studio 2022）C++ 工具集。
+•	日志中的 MSB8020 显示当前 Visual Studio 环境未安装该工具集：
+无法找到 Visual Studio 2022 的生成工具（平台工具集 =“v143”）。
+处理方式
+1.	在 Visual Studio Installer 中安装 使用 C++ 的桌面开发及其 MSVC v143 组件；或
+2.	在项目属性中，将平台工具集改为当前已安装的工具集（日志中检测到 v145）。修改后重新生成并验证。
+该问题是项目工具集与本机环境不匹配，未发现需要修改源代码，因此未提交代码修改。
+
+帮我根据这个
+
+<ItemGroup>
+    <ClInclude Include="MyPaint.h" />
+    <ClInclude Include="MyPaintDlg.h" />
+    <ClInclude Include="framework.h" />
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="Resource.h" />
+    <ClInclude Include="targetver.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="MyPaint.cpp" />
+    <ClCompile Include="MyPaintDlg.cpp" />
+    <ClCompile Include="pch.cpp">
+      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
+      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="MyPaint.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="res\MyPaint.rc2" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>
+
+分析这些文件的逻辑并告诉我我需要在每个文件里面写什么，第二点我希望能做奶油风的ui风格请给我些建议
+
+这个项目是 Visual Studio 向导生成的基于对话框的 MFC 应用。真正要写代码的主要是 MyPaintDlg.h/.cpp，再加上用资源编辑器画的界面 MyPaint.rc。其他文件基本不用动，或者只加几行。
+
+一、项目结构：程序怎么跑起来
+CMyPaintApp theApp（全局对象，MyPaint.cpp）
+   └─ InitInstance()
+        └─ CMyPaintDlg dlg;  dlg.DoModal()   ← 主窗口就是这个对话框
+             ├─ OnInitDialog()  初始化控件
+             ├─ 鼠标消息 → 记录图形
+             └─ OnPaint()       把所有图形画出来
+
+你贴的 .vcxproj 片段里各部分的意思：
+
+ClInclude 是头文件，ClCompile 是源文件。
+pch.cpp 标了 Create，表示它负责生成预编译头。其他 .cpp 第一行都必须是 #include "pch.h"。
+ResourceCompile 是界面资源（对话框、图标、字符串）。res\MyPaint.rc2 用来放手写资源，一般不用管。
+要新建文件（比如 Shape.h），请在 VS 的"解决方案资源管理器"里添加，.vcxproj 会自动更新，不要手改 XML。
+二、每个文件写什么
+文件	作用	要不要改
+targetver.h	指定目标 Windows 版本	❌ 不动
+framework.h	引入 MFC 头文件	❌ 不动
+pch.h / pch.cpp	预编译头	✏️ pch.h 加几行 include
+Resource.h	控件 ID 定义（资源编辑器自动维护）	⚠️ 只检查工具按钮的 ID 是否连续
+MyPaint.h/.cpp	应用类，启动对话框	✏️ 加 GDI+ 的初始化和释放
+MyPaint.rc	对话框布局	✏️ 用资源编辑器拖控件
+MyPaintDlg.h/.cpp	所有绘图逻辑	✅ 主要工作量在这里
+1. pch.h：加在 #include "framework.h" 后面
+cpp
+#include <vector>
+#include <atlimage.h>          // CImage，用来保存 PNG
+#include <gdiplus.h>           // GDI+：抗锯齿，线条更圆润
+#pragma comment(lib, "gdiplus.lib")
+2. MyPaint.h/.cpp：初始化 GDI+
+cpp
+// MyPaint.h，在 CMyPaintApp 类里加
+ULONG_PTR m_gdiplusToken = 0;
+virtual int ExitInstance();
+
+// MyPaint.cpp，InitInstance() 最开头
+Gdiplus::GdiplusStartupInput gdiIn;
+Gdiplus::GdiplusStartup(&m_gdiplusToken, &gdiIn, nullptr);
+
+int CMyPaintApp::ExitInstance()
+{
+    Gdiplus::GdiplusShutdown(m_gdiplusToken);
+    return CWinApp::ExitInstance();
+}
+3. MyPaint.rc：在资源编辑器里拖这些控件
+控件	ID	说明
+Picture Control	IDC_CANVAS	只用来占位，标出画布的位置和大小
+Radio Button ×5	IDC_TOOL_PEN、IDC_TOOL_LINE、IDC_TOOL_RECT、IDC_TOOL_ELLIPSE、IDC_TOOL_ERASER	属性里 Push-like 设为 True，看起来就像按钮。这 5 个 ID 必须连续，去 Resource.h 确认一下（比如 1001 到 1005）
+Button	IDC_BTN_COLOR	选颜色
+Slider	IDC_SLIDER_WIDTH	调线宽
+Button ×4	IDC_BTN_UNDO、IDC_BTN_REDO、IDC_BTN_CLEAR、IDC_BTN_SAVE	撤销、重做、清空、保存
+4. MyPaintDlg.h：数据结构和成员
+
+核心思路：不直接在屏幕上画，而是把每一笔存成数据，OnPaint 每次都根据数据重画。这样撤销、重做、窗口重绘都很简单。这一点也是代码评审时容易加分的地方。
+
+cpp
+#pragma once
+
+enum class Tool { Pen, Line, Rect, Ellipse, Eraser };   // 顺序要和控件 ID 顺序一致
+
+struct Shape {
+    Tool tool;
+    COLORREF color;
+    int width;
+    std::vector<CPoint> pts;   // 画笔/橡皮存所有点；直线/矩形/椭圆只存起点和终点
+};
+// 想让结构更清楚的话，可以把上面这些单独放进 Shape.h
+
+class CMyPaintDlg : public CDialogEx
+{
+    // ...向导生成的代码保留...
+protected:
+    static constexpr COLORREF CANVAS_BG = RGB(255, 253, 248);
+
+    std::vector<Shape> m_shapes, m_redo;
+    Shape    m_cur{};
+    bool     m_drawing = false;
+    Tool     m_tool  = Tool::Pen;
+    COLORREF m_color = RGB(110, 90, 75);
+    int      m_width = 4;
+    CRect    m_canvas;
+    CSliderCtrl m_sliderWidth;
+    CBrush   m_bgBrush;
+
+    void RenderCanvas(Gdiplus::Graphics& g);
+    void DrawShape(Gdiplus::Graphics& g, const Shape& s);
+
+    afx_msg void OnLButtonDown(UINT nFlags, CPoint point);
+    afx_msg void OnMouseMove(UINT nFlags, CPoint point);
+    afx_msg void OnLButtonUp(UINT nFlags, CPoint point);
+    afx_msg void OnHScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar);
+    afx_msg HBRUSH OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor);
+    afx_msg void OnToolChanged(UINT id);
+    afx_msg void OnBnClickedColor();
+    afx_msg void OnBnClickedUndo();
+    afx_msg void OnBnClickedRedo();
+    afx_msg void OnBnClickedClear();
+    afx_msg void OnBnClickedSave();
+};
+5. MyPaintDlg.cpp：关键实现
+
+消息映射和 DDX
+
+cpp
+void CMyPaintDlg::DoDataExchange(CDataExchange* pDX)
+{
+    CDialogEx::DoDataExchange(pDX);
+    DDX_Control(pDX, IDC_SLIDER_WIDTH, m_sliderWidth);
+}
+
+BEGIN_MESSAGE_MAP(CMyPaintDlg, CDialogEx)
+    ON_WM_PAINT()
+    ON_WM_QUERYDRAGICON()
+    ON_WM_LBUTTONDOWN()
+    ON_WM_MOUSEMOVE()
+    ON_WM_LBUTTONUP()
+    ON_WM_HSCROLL()
+    ON_WM_CTLCOLOR()
+    ON_CONTROL_RANGE(BN_CLICKED, IDC_TOOL_PEN, IDC_TOOL_ERASER, &CMyPaintDlg::OnToolChanged)
+    ON_BN_CLICKED(IDC_BTN_COLOR, &CMyPaintDlg::OnBnClickedColor)
+    ON_BN_CLICKED(IDC_BTN_UNDO,  &CMyPaintDlg::OnBnClickedUndo)
+    ON_BN_CLICKED(IDC_BTN_REDO,  &CMyPaintDlg::OnBnClickedRedo)
+    ON_BN_CLICKED(IDC_BTN_CLEAR, &CMyPaintDlg::OnBnClickedClear)
+    ON_BN_CLICKED(IDC_BTN_SAVE,  &CMyPaintDlg::OnBnClickedSave)
+END_MESSAGE_MAP()
+
+OnInitDialog：加在 return TRUE; 前面
+
+cpp
+CWnd* pCanvas = GetDlgItem(IDC_CANVAS);
+pCanvas->GetWindowRect(&m_canvas);
+ScreenToClient(&m_canvas);
+pCanvas->ShowWindow(SW_HIDE);            // 占位控件只用来取位置
+
+m_sliderWidth.SetRange(1, 30);
+m_sliderWidth.SetPos(m_width);
+CheckRadioButton(IDC_TOOL_PEN, IDC_TOOL_ERASER, IDC_TOOL_PEN);
+m_bgBrush.CreateSolidBrush(RGB(250, 243, 232));   // 奶油色背景
+
+鼠标三件套
+
+cpp
+void CMyPaintDlg::OnLButtonDown(UINT nFlags, CPoint pt)
+{
+    if (!m_canvas.PtInRect(pt)) return;
+    SetCapture();                         // 鼠标拖出画布也能收到消息
+    m_drawing = true;
+    m_cur = { m_tool, m_color, m_width, {} };
+    m_cur.pts.push_back(pt);
+    if (m_tool != Tool::Pen && m_tool != Tool::Eraser)
+        m_cur.pts.push_back(pt);          // 第二个点作为终点
+    CDialogEx::OnLButtonDown(nFlags, pt);
+}
+
+void CMyPaintDlg::OnMouseMove(UINT nFlags, CPoint pt)
+{
+    if (m_drawing) {
+        pt.x = max(m_canvas.left, min(pt.x, m_canvas.right - 1));
+        pt.y = max(m_canvas.top,  min(pt.y, m_canvas.bottom - 1));
+        if (m_cur.tool == Tool::Pen || m_cur.tool == Tool::Eraser) m_cur.pts.push_back(pt);
+        else m_cur.pts[1] = pt;           // 拖动时实时预览
+        InvalidateRect(&m_canvas, FALSE); // FALSE：不擦背景，避免闪烁
+    }
+    CDialogEx::OnMouseMove(nFlags, pt);
+}
+
+void CMyPaintDlg::OnLButtonUp(UINT nFlags, CPoint pt)
+{
+    if (m_drawing) {
+        ReleaseCapture();
+        m_drawing = false;
+        m_shapes.push_back(m_cur);
+        m_redo.clear();                   // 画了新的一笔，重做栈就失效了
+        InvalidateRect(&m_canvas, FALSE);
+    }
+    CDialogEx::OnLButtonUp(nFlags, pt);
+}
+
+绘制（双缓冲 + GDI+ 抗锯齿）：把向导生成的 OnPaint 里 else { CDialogEx::OnPaint(); } 这一段换掉
+
+cpp
+else
+{
+    CPaintDC dc(this);
+    CDC mem; mem.CreateCompatibleDC(&dc);
+    CBitmap bmp; bmp.CreateCompatibleBitmap(&dc, m_canvas.Width(), m_canvas.Height());
+    CBitmap* old = mem.SelectObject(&bmp);
+    { Gdiplus::Graphics g(mem.GetSafeHdc()); RenderCanvas(g); }
+    dc.BitBlt(m_canvas.left, m_canvas.top, m_canvas.Width(), m_canvas.Height(), &mem, 0, 0, SRCCOPY);
+    mem.SelectObject(old);
+}
+cpp
+void CMyPaintDlg::RenderCanvas(Gdiplus::Graphics& g)
+{
+    using namespace Gdiplus;
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.Clear(Color(255, GetRValue(CANVAS_BG), GetGValue(CANVAS_BG), GetBValue(CANVAS_BG)));
+    g.TranslateTransform((REAL)-m_canvas.left, (REAL)-m_canvas.top);  // 客户区坐标 → 画布坐标
+    for (const auto& s : m_shapes) DrawShape(g, s);
+    if (m_drawing) DrawShape(g, m_cur);
+}
+
+void CMyPaintDlg::DrawShape(Gdiplus::Graphics& g, const Shape& s)
+{
+    using namespace Gdiplus;
+    if (s.pts.empty()) return;
+    COLORREF c = (s.tool == Tool::Eraser) ? CANVAS_BG : s.color;   // 橡皮 = 用背景色画
+    Pen pen(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)), (REAL)s.width);
+    pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+
+    if (s.tool == Tool::Pen || s.tool == Tool::Eraser) {
+        std::vector<Point> v;
+        for (const auto& p : s.pts) v.emplace_back((INT)p.x, (INT)p.y);
+        if (v.size() == 1) v.emplace_back(v[0].X + 1, v[0].Y);     // 只点一下也能画出一个点
+        g.DrawLines(&pen, v.data(), (INT)v.size());
+        return;
+    }
+    CPoint a = s.pts.front(), b = s.pts.back();
+    INT x = min(a.x, b.x), y = min(a.y, b.y), w = abs(a.x - b.x), h = abs(a.y - b.y);
+    switch (s.tool) {
+    case Tool::Line:    g.DrawLine(&pen, (INT)a.x, (INT)a.y, (INT)b.x, (INT)b.y); break;
+    case Tool::Rect:    g.DrawRectangle(&pen, x, y, w, h); break;
+    case Tool::Ellipse: g.DrawEllipse(&pen, x, y, w, h); break;
+    default: break;
+    }
+}
+
+工具栏功能
+
+cpp
+void CMyPaintDlg::OnToolChanged(UINT id) { m_tool = static_cast<Tool>(id - IDC_TOOL_PEN); }
+
+void CMyPaintDlg::OnHScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar)
+{
+    if (pScrollBar && pScrollBar->GetSafeHwnd() == m_sliderWidth.GetSafeHwnd())
+        m_width = m_sliderWidth.GetPos();
+    CDialogEx::OnHScroll(nSBCode, nPos, pScrollBar);
+}
+
+void CMyPaintDlg::OnBnClickedColor()
+{
+    CColorDialog dlg(m_color, CC_FULLOPEN);
+    if (dlg.DoModal() == IDOK) m_color = dlg.GetColor();
+}
+
+void CMyPaintDlg::OnBnClickedUndo()
+{
+    if (m_shapes.empty()) return;
+    m_redo.push_back(m_shapes.back()); m_shapes.pop_back();
+    InvalidateRect(&m_canvas, FALSE);
+}
+
+void CMyPaintDlg::OnBnClickedRedo()
+{
+    if (m_redo.empty()) return;
+    m_shapes.push_back(m_redo.back()); m_redo.pop_back();
+    InvalidateRect(&m_canvas, FALSE);
+}
+
+void CMyPaintDlg::OnBnClickedClear()
+{
+    m_shapes.clear(); m_redo.clear();
+    InvalidateRect(&m_canvas, FALSE);
+}
+
+void CMyPaintDlg::OnBnClickedSave()
+{
+    CFileDialog dlg(FALSE, _T("png"), _T("drawing.png"), OFN_OVERWRITEPROMPT,
+                    _T("PNG (*.png)|*.png|BMP (*.bmp)|*.bmp||"));
+    if (dlg.DoModal() != IDOK) return;
+    CImage img;
+    img.Create(m_canvas.Width(), m_canvas.Height(), 24);
+    HDC hdc = img.GetDC();
+    { Gdiplus::Graphics g(hdc); RenderCanvas(g); }   // 复用同一个渲染函数
+    img.ReleaseDC();
+    img.Save(dlg.GetPathName());                     // 按扩展名自动选择格式
+}
+
+两个常见的坑
+
+对话框程序里按 Enter 或 Esc 会直接关闭窗口。可以重写 OnOK() 把它留空，或者在 PreTranslateMessage 里拦截。顺便还能在那里加上 Ctrl+Z / Ctrl+Y 快捷键，这是加分项。
+InvalidateRect 一定要传 FALSE，再配合上面的双缓冲，画图时就不会闪。
+
+时间紧的话建议按这个顺序做：画笔 → 直线/矩形/椭圆 → 颜色和线宽 → 撤销/清空 → 保存 → UI 美化。
+
+三、奶油风 UI 建议
+配色（温暖、低饱和，不用纯黑纯白）
+用途	颜色	RGB
+窗口背景	奶油白	250, 243, 232
+画布	暖白	255, 253, 248
+按钮底色	奶茶色	239, 226, 208
+选中、强调	焦糖色	200, 162, 124
+文字、默认画笔	可可棕	110, 90, 75
+边框、分隔线	浅杏色	232, 220, 203
+预设色板	奶油黄、樱花粉、抹茶绿、雾霾蓝	246,227,180 / 243,213,208 / 207,224,195 / 201,216,228
+具体怎么实现
+
+① 背景和文字颜色：OnCtlColor
+
+cpp
+HBRUSH CMyPaintDlg::OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor)
+{
+    if (nCtlColor == CTLCOLOR_DLG) return m_bgBrush;
+    if (nCtlColor == CTLCOLOR_STATIC) {          // 文字标签、滑块的背景
+        pDC->SetTextColor(RGB(110, 90, 75));
+        pDC->SetBkMode(TRANSPARENT);
+        return m_bgBrush;
+    }
+    return CDialogEx::OnCtlColor(pDC, pWnd, nCtlColor);
+}
+
+② 按钮：普通 CButton 改不了底色。最省事的办法是把变量类型换成 CMFCButton：
+
+cpp
+// .h 里：CMFCButton m_btnUndo;   DoDataExchange 里：DDX_Control(pDX, IDC_BTN_UNDO, m_btnUndo);
+m_btnUndo.m_bDontUseWinXPTheme = TRUE;
+m_btnUndo.m_nFlatStyle = CMFCButton::BUTTONSTYLE_FLAT;
+m_btnUndo.SetFaceColor(RGB(239, 226, 208));
+m_btnUndo.SetTextColor(RGB(110, 90, 75));
+
+想要真正的圆角胶囊按钮，就把按钮设成 Owner Draw，在 OnDrawItem 里用 GDI+ 的 GraphicsPath 画圆角矩形。工作量会大一些，但奶油风的效果最好。
+
+③ 画布做成"卡片"：画布四周留 12–16px 的空白，在 OnPaint 里先在画布外围画一圈浅杏色圆角边框，再往右下偏移 2–3px 画一层很淡的阴影（比如 Color(30, 150, 120, 90)）。画布就像一张放在奶油色桌面上的纸。
+
+④ 预设色板代替系统取色器：在工具栏放 6–8 个圆形色块（用上面的配色），点一下就切换颜色，当前选中的外面加一圈焦糖色的环。CColorDialog 保留成"更多颜色…"。这一项最能体现奶油风，也很实用。
+
+⑤ 字体：把 .rc 里对话框的 FONT 9, "MS Shell Dlg" 改成 FONT 10, "Segoe UI"；如果界面用韩文，就用 "맑은 고딕"。文字一律用可可棕，不用纯黑。
+
+⑥ 细节
+
+线条一律用圆头圆角（上面代码里已经设了 LineCapRound），看起来更柔和。
+选中的工具用焦糖色底，没选中的用奶茶色底，状态一目了然。
+间距统一用 8px 的倍数，工具栏按功能分组：工具 | 颜色和线宽 | 撤销/重做/清空/保存。
+换一个软萌一点的程序图标（res\MyPaint.ico），截图提交时第一眼会很加分。
+
+布局可以参考这样：
+
+┌──────────────────────────────────────────────┐  背景 #FAF3E8
+│ ✏ ╱ ▢ ◯ ⌫  │ ● ● ● ● ● ●  [更多] │ 线宽 ━━○━━ │
+│                                     ↶ ↷ 🗑 💾 │
+│  ╭────────────────────────────────────────╮  │
+│  │                                        │  │  画布 #FFFDF8
+│  │              （画布区域）              │  │  圆角 + 淡阴影
+│  ╰────────────────────────────────────────╯  │
+└──────────────────────────────────────────────┘
+
+既然这是要提交的作业，评审最看重的还是功能完整、代码结构清楚。上面的数据和渲染分开写、双缓冲、撤销/重做都可以在说明文档里点出来。奶油风 UI 做到 ①②④⑤ 就已经很有辨识度了，③ 和圆角按钮有时间再加。
+
+那能告诉我奶油风的UI配色建议么
+
+奶油风配色的关键是：颜色暖、饱和度低、不用纯黑纯白。下面是三套可以直接用的方案，再加一组画笔预设色，色块如下：
+
+搭配原则
+
+60-30-10 比例：60% 用背景奶油色，30% 用按钮和边框的奶茶色，10% 用强调色（只给当前选中的工具、色块外圈和保存按钮）。强调色用多了，奶油感就没了。
+不用纯黑 #000 和纯白 #FFF：文字用可可棕，画布用带一点暖调的白，整体才"软"。
+层次靠明度差，不靠阴影：背景 → 画布 → 按钮之间各差一点亮度就够了。要加阴影的话，用很淡的暖棕色，不要用灰色。
+文字要看得清：可可棕文字放在奶油底上的对比度足够，不要为了"更淡"再调浅。
+三套里选一套就好，不要混用。如果是交作业，方案 A 最稳，看起来也最专业。
+
+在 MFC 里统一管理颜色
+
+建议新建一个 Theme.h，以后换配色只改这一个文件：
+
+cpp
+#pragma once
+namespace Theme {
+    // 方案 A：经典奶茶
+    constexpr COLORREF Bg       = RGB(250, 243, 232);
+    constexpr COLORREF Canvas   = RGB(255, 253, 248);
+    constexpr COLORREF Button   = RGB(239, 226, 208);
+    constexpr COLORREF Accent   = RGB(200, 162, 124);
+    constexpr COLORREF Border   = RGB(232, 220, 203);
+    constexpr COLORREF Text     = RGB(110,  90,  75);
+
+    constexpr COLORREF BrushPresets[] = {
+        RGB(110, 90, 75),  RGB(200, 162, 124), RGB(231, 184, 102), RGB(232, 165, 152),
+        RGB(157, 180, 138), RGB(143, 169, 194), RGB(180, 165, 201), RGB(240, 196, 200)
+    };
+}
+
+然后把上一条回答里写死的 RGB 换成这些常量：CANVAS_BG 换成 Theme::Canvas，m_bgBrush.CreateSolidBrush(Theme::Bg)，OnCtlColor 里用 Theme::Text，按钮用 SetFaceColor(Theme::Button)。预设色板直接遍历 Theme::BrushPresets 画圆形色块就行。代码评审时，这种"颜色集中管理"的写法也是一个小加分点。
+我想知道如果要加入图层分层需要改变那些代码结构
+
+加图层后，真正要动的地方有四个：数据模型、渲染流程、橡皮擦、撤销/重做。界面上再加一个图层面板就可以了。
+
+一、改动总览
+位置	原来	加图层后
+数据	std::vector<Shape> m_shapes	std::vector<Layer> m_layers + 当前图层下标 m_active
+鼠标松开	图形加进 m_shapes	图形加进 m_layers[m_active].shapes
+渲染	把所有图形直接画到画布上	每个图层先画到一张透明底的位图，再从下往上叠加
+橡皮擦	用背景色涂	把像素擦成透明（否则会把下面的图层也盖住）
+撤销	只存"最后一笔"	操作可能是画画、加图层、删图层、移动图层……改成存整份快照
+界面	无	图层列表 + 新建/删除/上移/下移按钮 + 不透明度滑块
+二、数据模型：新建 Layer.h
+cpp
+#pragma once
+#include "Shape.h"
+
+struct Layer {
+    CString name;
+    bool visible = true;
+    BYTE opacity = 255;          // 0~255
+    std::vector<Shape> shapes;
+};
+
+MyPaintDlg.h 里的成员这样改：
+
+cpp
+// 删掉：std::vector<Shape> m_shapes, m_redo;
+std::vector<Layer> m_layers;                    // 下标 0 = 最底层
+int  m_active = 0;                              // 当前正在画的图层
+int  m_layerCounter = 1;                        // 给新图层起名用
+std::vector<std::vector<Layer>> m_undo, m_redo; // 快照栈
+CListCtrl   m_layerList;
+CSliderCtrl m_sliderOpacity;
+bool m_updatingList = false;                    // 防止刷新列表时触发事件
+
+void PushUndo();
+void RefreshLayerList();
+afx_msg void OnLvnItemchangedLayers(NMHDR* pNMHDR, LRESULT* pResult);
+afx_msg void OnBnClickedLayerAdd();
+afx_msg void OnBnClickedLayerDelete();
+afx_msg void OnBnClickedLayerUp();
+afx_msg void OnBnClickedLayerDown();
+
+在 OnInitDialog 里先建好第一个图层：
+
+cpp
+Layer first; first.name = _T("图层 1");
+m_layers.push_back(first);
+m_active = 0;
+三、鼠标处理：只改目标图层
+cpp
+// OnLButtonDown 开头加一句：隐藏的图层不让画，避免"画了看不到"
+if (!m_layers[m_active].visible) return;
+
+// OnLButtonUp 里改成：
+PushUndo();                                   // 修改前先存快照
+m_layers[m_active].shapes.push_back(m_cur);
+
+OnMouseMove 不用改。
+
+四、渲染：逐层画到透明位图，再叠加
+
+这是改动最大的一处。RenderCanvas 整个换掉：
+
+cpp
+void CMyPaintDlg::RenderCanvas(Gdiplus::Graphics& g)
+{
+    using namespace Gdiplus;
+    const int w = m_canvas.Width(), h = m_canvas.Height();
+    g.Clear(Color(255, GetRValue(Theme::Canvas), GetGValue(Theme::Canvas), GetBValue(Theme::Canvas)));
+
+    for (int i = 0; i < (int)m_layers.size(); ++i) {          // 从下往上画
+        const Layer& L = m_layers[i];
+        if (!L.visible) continue;
+
+        Bitmap layerBmp(w, h, PixelFormat32bppPARGB);         // 透明底
+        {
+            Graphics lg(&layerBmp);
+            lg.SetSmoothingMode(SmoothingModeAntiAlias);
+            lg.Clear(Color(0, 0, 0, 0));
+            lg.TranslateTransform((REAL)-m_canvas.left, (REAL)-m_canvas.top);
+            for (const auto& s : L.shapes) DrawShape(lg, s);
+            if (m_drawing && i == m_active) DrawShape(lg, m_cur);   // 正在画的这一笔
+        }
+
+        REAL a = L.opacity / 255.0f;                          // 图层不透明度
+        ColorMatrix cm = {{ {1,0,0,0,0}, {0,1,0,0,0}, {0,0,1,0,0}, {0,0,0,a,0}, {0,0,0,0,1} }};
+        ImageAttributes ia;
+        ia.SetColorMatrix(&cm);
+        g.DrawImage(&layerBmp, Rect(0, 0, w, h), 0, 0, w, h, UnitPixel, &ia);
+    }
+}
+
+OnPaint 和保存 PNG 的代码都不用改，因为它们本来就是调用 RenderCanvas。保存出来的 PNG 就是所有可见图层合并后的结果。
+
+五、橡皮擦：改成"擦成透明"
+
+如果还用背景色涂，上层的橡皮痕迹会变成一块奶油色补丁，把下层的内容盖住。DrawShape 里画笔和橡皮的分支改成这样：
+
+cpp
+const bool erase = (s.tool == Tool::Eraser);
+Color col = erase ? Color(0, 0, 0, 0)
+                  : Color(255, GetRValue(s.color), GetGValue(s.color), GetBValue(s.color));
+Pen pen(col, (REAL)s.width);
+pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+
+if (s.tool == Tool::Pen || erase) {
+    std::vector<Point> v;
+    for (const auto& p : s.pts) v.emplace_back((INT)p.x, (INT)p.y);
+    if (v.size() == 1) v.emplace_back(v[0].X + 1, v[0].Y);
+
+    if (erase) g.SetCompositingMode(CompositingModeSourceCopy);  // 直接写入透明像素，不做叠加
+    g.DrawLines(&pen, v.data(), (INT)v.size());
+    if (erase) g.SetCompositingMode(CompositingModeSourceOver);  // 恢复默认
+    return;
+}
+// 直线、矩形、椭圆部分不变
+
+这样橡皮只擦当前图层，下面的图层会透出来，和 Photoshop 的效果一样。
+
+六、撤销/重做：改成快照
+
+加了图层以后，"操作"不再只有画一笔这一种，所以最省事的做法是：每次修改前把整个 m_layers 存一份。图形只是一些坐标点，作业规模下内存完全够用。
+
+cpp
+void CMyPaintDlg::PushUndo()
+{
+    m_undo.push_back(m_layers);
+    if (m_undo.size() > 50) m_undo.erase(m_undo.begin());   // 最多存 50 步
+    m_redo.clear();
+}
+
+void CMyPaintDlg::OnBnClickedUndo()
+{
+    if (m_undo.empty()) return;
+    m_redo.push_back(m_layers);
+    m_layers = m_undo.back(); m_undo.pop_back();
+    m_active = min(m_active, (int)m_layers.size() - 1);
+    RefreshLayerList();
+    InvalidateRect(&m_canvas, FALSE);
+}
+// OnBnClickedRedo 对称地写：从 m_redo 取，旧的放进 m_undo
+
+画画、新建、删除、移动图层之前，都先调用一次 PushUndo()。"清空"按钮改成只清空当前图层：PushUndo(); m_layers[m_active].shapes.clear();。
+
+如果想在代码评审里多拿分，可以改用命令模式（每种操作一个 Command 类，带 Do() / Undo()）。更省内存，也更能体现设计能力，但代码量会多一倍左右，时间紧就先用快照。
+
+七、图层面板
+
+资源编辑器里加这些控件（ID 要同步写进 Resource.h）：
+
+List Control IDC_LAYER_LIST：View 设为 Report
+按钮：IDC_LAYER_ADD、IDC_LAYER_DELETE、IDC_LAYER_UP、IDC_LAYER_DOWN
+Slider IDC_SLIDER_OPACITY
+
+初始化（放在 OnInitDialog 里）：
+
+cpp
+m_layerList.SetExtendedStyle(LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);  // 复选框 = 显示/隐藏
+m_layerList.InsertColumn(0, _T("图层"), LVCFMT_LEFT, 140);
+m_layerList.SetBkColor(Theme::Bg);                // 奶油风
+m_layerList.SetTextBkColor(Theme::Bg);
+m_layerList.SetTextColor(Theme::Text);
+m_sliderOpacity.SetRange(0, 100);
+m_sliderOpacity.SetPos(100);
+RefreshLayerList();
+
+列表刷新：列表的第一行显示最上层，所以行号和下标是反过来的。
+
+cpp
+void CMyPaintDlg::RefreshLayerList()
+{
+    m_updatingList = true;               // InsertItem/SetCheck 都会触发 LVN_ITEMCHANGED，先屏蔽
+    m_layerList.DeleteAllItems();
+    const int n = (int)m_layers.size();
+    for (int r = 0; r < n; ++r) {
+        int idx = n - 1 - r;
+        m_layerList.InsertItem(r, m_layers[idx].name);
+        m_layerList.SetCheck(r, m_layers[idx].visible);
+    }
+    int row = n - 1 - m_active;
+    m_layerList.SetItemState(row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    m_sliderOpacity.SetPos(m_layers[m_active].opacity * 100 / 255);
+    m_updatingList = false;
+}
+
+选中图层和切换显示：
+
+cpp
+// 消息映射：ON_NOTIFY(LVN_ITEMCHANGED, IDC_LAYER_LIST, &CMyPaintDlg::OnLvnItemchangedLayers)
+void CMyPaintDlg::OnLvnItemchangedLayers(NMHDR* pNMHDR, LRESULT* pResult)
+{
+    *pResult = 0;
+    if (m_updatingList) return;
+    auto* p = reinterpret_cast<NMLISTVIEW*>(pNMHDR);
+    if (!(p->uChanged & LVIF_STATE) || p->iItem < 0) return;
+    int idx = (int)m_layers.size() - 1 - p->iItem;
+
+    if ((p->uNewState & LVIS_SELECTED) && !(p->uOldState & LVIS_SELECTED)) {
+        m_active = idx;
+        m_sliderOpacity.SetPos(m_layers[idx].opacity * 100 / 255);
+    }
+    bool checked = m_layerList.GetCheck(p->iItem) != FALSE;
+    if (m_layers[idx].visible != checked) {
+        m_layers[idx].visible = checked;
+        InvalidateRect(&m_canvas, FALSE);
+    }
+}
+
+新建、删除、移动：
+
+cpp
+void CMyPaintDlg::OnBnClickedLayerAdd()
+{
+    PushUndo();
+    Layer L; L.name.Format(_T("图层 %d"), ++m_layerCounter);
+    m_layers.insert(m_layers.begin() + m_active + 1, L);   // 插在当前图层上方
+    ++m_active;
+    RefreshLayerList();
+}
+
+void CMyPaintDlg::OnBnClickedLayerDelete()
+{
+    if (m_layers.size() <= 1) return;                      // 至少保留一个图层
+    PushUndo();
+    m_layers.erase(m_layers.begin() + m_active);
+    m_active = min(m_active, (int)m_layers.size() - 1);
+    RefreshLayerList();
+    InvalidateRect(&m_canvas, FALSE);
+}
+
+void CMyPaintDlg::OnBnClickedLayerUp()
+{
+    if (m_active >= (int)m_layers.size() - 1) return;
+    PushUndo();
+    std::swap(m_layers[m_active], m_layers[m_active + 1]);
+    ++m_active;
+    RefreshLayerList();
+    InvalidateRect(&m_canvas, FALSE);
+}
+// OnBnClickedLayerDown 对称地写：和 m_active - 1 交换
+
+不透明度：在原来的 OnHScroll 里加一个分支。
+
+cpp
+if (pScrollBar && pScrollBar->GetSafeHwnd() == m_sliderOpacity.GetSafeHwnd()) {
+    m_layers[m_active].opacity = (BYTE)(m_sliderOpacity.GetPos() * 255 / 100);
+    InvalidateRect(&m_canvas, FALSE);
+}
+八、性能（可选）
+
+上面的写法每次鼠标移动都会把所有图层重画一遍。图层少、笔画少的时候完全没问题，作业演示也足够。如果图层多了开始卡，可以这样优化：
+
+在 OnLButtonDown 时，把当前图层下面的所有图层合成一张位图、上面的合成一张，缓存起来。
+拖动过程中只重画当前图层，然后按"下方缓存 → 当前图层 → 上方缓存"三张叠加。
+松开鼠标后丢掉缓存。
+
+这样不管有多少图层，拖动时都只画三张图。
+
+如果还想"保存后能继续按图层编辑"，就要另外定义一个工程文件格式，用 CArchive 把 m_layers 序列化。PNG 只能存合并后的结果。这一项属于加分功能，时间不够可以只在说明文档里提一句"后续可扩展"。
+
+如果想要加入色环（HSV 圆形取色器）需要添加什么样的组件
+
+要加色环，核心是写一个自定义控件类。MFC 没有现成的圆形取色器，需要自己画。整体由下面几部分组成：
+
+一、需要添加的组件
+组件	类型	作用
+ColorUtil.h	新文件	HSV ↔ RGB 互相转换
+ColorWheel.h/.cpp	新文件，自定义控件 CColorWheel	画色盘，处理鼠标拖动选色
+色盘占位控件	.rc 里的 Picture Control	给色环提供位置和大小，再用 CColorWheel 子类化
+亮度滑块	竖向 CSliderCtrl	调 V（明暗）。色盘本身只表示 H 和 S
+颜色预览块	Static	显示当前选中的颜色
+HEX 输入框（可选）	Edit	显示或输入 #C8A27C 这样的值
+自定义消息	WM_APP + 1	色环通知主对话框"颜色变了"
+
+色盘的原理：角度 = 色相 H，离圆心的距离 = 饱和度 S，圆心是白色、边缘是纯色，亮度 V 交给旁边的滑块。这是最简单、也最好用的一种结构。
+
+二、ColorUtil.h：颜色转换
+cpp
+#pragma once
+#include <cmath>
+
+struct HSV { float h, s, v; };   // h: 0~360，s/v: 0~1
+
+inline COLORREF HsvToRgb(HSV c)
+{
+    float h = fmodf(c.h, 360.f); if (h < 0) h += 360.f;
+    float C = c.v * c.s;
+    float X = C * (1 - fabsf(fmodf(h / 60.f, 2.f) - 1));
+    float m = c.v - C, r = 0, g = 0, b = 0;
+    if      (h <  60) { r = C; g = X; }
+    else if (h < 120) { r = X; g = C; }
+    else if (h < 180) { g = C; b = X; }
+    else if (h < 240) { g = X; b = C; }
+    else if (h < 300) { r = X; b = C; }
+    else              { r = C; b = X; }
+    return RGB((BYTE)((r + m) * 255 + 0.5f), (BYTE)((g + m) * 255 + 0.5f), (BYTE)((b + m) * 255 + 0.5f));
+}
+
+inline HSV RgbToHsv(COLORREF c)
+{
+    float r = GetRValue(c) / 255.f, g = GetGValue(c) / 255.f, b = GetBValue(c) / 255.f;
+    float mx = max(r, max(g, b)), mn = min(r, min(g, b)), d = mx - mn;
+    HSV o{ 0, mx > 0 ? d / mx : 0, mx };
+    if (d > 0) {
+        if (mx == r)      o.h = 60 * fmodf((g - b) / d, 6.f);
+        else if (mx == g) o.h = 60 * ((b - r) / d + 2);
+        else              o.h = 60 * ((r - g) / d + 4);
+        if (o.h < 0) o.h += 360;
+    }
+    return o;
+}
+三、CColorWheel：自定义控件
+
+ColorWheel.h
+
+cpp
+#pragma once
+#include "ColorUtil.h"
+
+#define WM_COLORWHEEL_CHANGED (WM_APP + 1)   // wParam = 新颜色
+
+class CColorWheel : public CStatic
+{
+public:
+    void SetColor(COLORREF c);               // 外部设置颜色（比如点了预设色块）
+    void SetValue(float v);                  // 亮度滑块调用
+    COLORREF GetColor() const { return HsvToRgb(m_hsv); }
+    float    GetValue() const { return m_hsv.v; }
+
+protected:
+    HSV    m_hsv{ 0, 0, 1 };
+    CImage m_cache;                          // 预先画好的色盘，避免每帧逐像素计算
+    float  m_cacheV = -1;
+    bool   m_dragging = false;
+
+    void  RebuildCache();
+    void  PickAt(CPoint pt);
+    void  GetGeometry(float& cx, float& cy, float& R);
+
+    afx_msg void OnPaint();
+    afx_msg BOOL OnEraseBkgnd(CDC*) { return TRUE; }
+    afx_msg void OnLButtonDown(UINT nFlags, CPoint pt);
+    afx_msg void OnMouseMove(UINT nFlags, CPoint pt);
+    afx_msg void OnLButtonUp(UINT nFlags, CPoint pt);
+    DECLARE_MESSAGE_MAP()
+};
+
+ColorWheel.cpp
+
+cpp
+#include "pch.h"
+#include "ColorWheel.h"
+#include "Theme.h"
+
+static const float PI = 3.14159265f;
+
+BEGIN_MESSAGE_MAP(CColorWheel, CStatic)
+    ON_WM_PAINT()
+    ON_WM_ERASEBKGND()
+    ON_WM_LBUTTONDOWN()
+    ON_WM_MOUSEMOVE()
+    ON_WM_LBUTTONUP()
+END_MESSAGE_MAP()
+
+void CColorWheel::GetGeometry(float& cx, float& cy, float& R)
+{
+    CRect rc; GetClientRect(&rc);
+    cx = rc.Width() / 2.f; cy = rc.Height() / 2.f;
+    R = min(cx, cy) - 8;                     // 留出边距，选色圆圈画到边上也不会被裁掉
+}
+
+// 逐像素生成色盘。只在亮度或尺寸变化时才重算
+void CColorWheel::RebuildCache()
+{
+    CRect rc; GetClientRect(&rc);
+    const int w = rc.Width(), h = rc.Height();
+    if (m_cache.IsNull() || m_cache.GetWidth() != w || m_cache.GetHeight() != h) {
+        m_cache.Destroy();
+        m_cache.Create(w, h, 32);
+    }
+    float cx, cy, R; GetGeometry(cx, cy, R);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float dx = x - cx, dy = y - cy, d = sqrtf(dx * dx + dy * dy);
+            COLORREF c = Theme::Bg;                              // 圆外填背景色
+            if (d <= R) {
+                float hue = atan2f(-dy, dx) * 180.f / PI;        // 屏幕 y 轴向下，所以取反
+                if (hue < 0) hue += 360.f;
+                c = HsvToRgb({ hue, d / R, m_hsv.v });
+            }
+            BYTE* p = (BYTE*)m_cache.GetPixelAddress(x, y);      // 像素顺序是 BGRA
+            p[0] = GetBValue(c); p[1] = GetGValue(c); p[2] = GetRValue(c); p[3] = 255;
+        }
+    m_cacheV = m_hsv.v;
+}
+
+void CColorWheel::OnPaint()
+{
+    CPaintDC dc(this);
+    if (m_cache.IsNull() || m_cacheV != m_hsv.v) RebuildCache();
+
+    CRect rc; GetClientRect(&rc);
+    CDC mem; mem.CreateCompatibleDC(&dc);
+    CBitmap bmp; bmp.CreateCompatibleBitmap(&dc, rc.Width(), rc.Height());
+    CBitmap* old = mem.SelectObject(&bmp);
+    m_cache.BitBlt(mem.GetSafeHdc(), 0, 0);
+    {
+        using namespace Gdiplus;
+        Graphics g(mem.GetSafeHdc());
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        float cx, cy, R; GetGeometry(cx, cy, R);
+
+        // 用抗锯齿的描边盖住逐像素生成时的锯齿边
+        Pen edge(Color(255, GetRValue(Theme::Border), GetGValue(Theme::Border), GetBValue(Theme::Border)), 2.f);
+        g.DrawEllipse(&edge, cx - R, cy - R, 2 * R, 2 * R);
+
+        // 当前选中位置：白色圆圈 + 外面一圈淡棕色细线，在任何颜色上都看得清
+        float rad = m_hsv.h * PI / 180.f, r = m_hsv.s * R;
+        float mx = cx + r * cosf(rad), my = cy - r * sinf(rad);
+        Pen white(Color(255, 255, 255, 255), 2.5f);
+        Pen brown(Color(160, 110, 90, 75), 1.f);
+        g.DrawEllipse(&white, mx - 6, my - 6, 12.f, 12.f);
+        g.DrawEllipse(&brown, mx - 7.5f, my - 7.5f, 15.f, 15.f);
+    }
+    dc.BitBlt(0, 0, rc.Width(), rc.Height(), &mem, 0, 0, SRCCOPY);
+    mem.SelectObject(old);
+}
+
+void CColorWheel::PickAt(CPoint pt)
+{
+    float cx, cy, R; GetGeometry(cx, cy, R);
+    float dx = pt.x - cx, dy = pt.y - cy;
+    float hue = atan2f(-dy, dx) * 180.f / PI;
+    if (hue < 0) hue += 360.f;
+    m_hsv.h = hue;
+    m_hsv.s = min(1.f, sqrtf(dx * dx + dy * dy) / R);  // 拖到圆外也能继续调，饱和度封顶为 1
+    Invalidate(FALSE);
+    GetParent()->SendMessage(WM_COLORWHEEL_CHANGED, (WPARAM)GetColor(), (LPARAM)GetDlgCtrlID());
+}
+
+void CColorWheel::OnLButtonDown(UINT nFlags, CPoint pt)
+{
+    float cx, cy, R; GetGeometry(cx, cy, R);
+    float dx = pt.x - cx, dy = pt.y - cy;
+    if (sqrtf(dx * dx + dy * dy) > R + 4) return;      // 点在圆外不响应
+    SetCapture();
+    m_dragging = true;
+    PickAt(pt);
+}
+
+void CColorWheel::OnMouseMove(UINT nFlags, CPoint pt)
+{
+    if (m_dragging) PickAt(pt);
+}
+
+void CColorWheel::OnLButtonUp(UINT nFlags, CPoint pt)
+{
+    if (m_dragging) { ReleaseCapture(); m_dragging = false; }
+}
+
+void CColorWheel::SetColor(COLORREF c)
+{
+    HSV n = RgbToHsv(c);
+    if (n.s == 0 || n.v == 0) n.h = m_hsv.h;   // 灰色和黑色没有色相，保留原来的 H，圆圈不会乱跳
+    m_hsv = n;
+    Invalidate(FALSE);
+}
+
+void CColorWheel::SetValue(float v)
+{
+    m_hsv.v = v;
+    Invalidate(FALSE);                         // OnPaint 发现 V 变了会自动重建缓存
+}
+四、接入主对话框
+
+1. 资源编辑器里加控件
+
+Picture Control IDC_COLOR_WHEEL：拉成正方形（大约 140×140 像素），属性里 Notify 设为 True。不设的话静态控件收不到鼠标消息。
+竖向 Slider IDC_SLIDER_VALUE：放在色环右边，Orientation 设为 Vertical。
+Static IDC_COLOR_PREVIEW：一个小方块，用来显示当前颜色。
+Edit IDC_EDIT_HEX：可选，设为只读就行。
+
+2. MyPaintDlg.h
+
+cpp
+#include "ColorWheel.h"
+
+CColorWheel m_wheel;
+CSliderCtrl m_sliderValue;
+CBrush      m_previewBrush;
+
+void UpdateColorPreview();
+afx_msg LRESULT OnColorWheelChanged(WPARAM wParam, LPARAM lParam);
+afx_msg void OnVScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar);
+
+3. MyPaintDlg.cpp
+
+cpp
+// DoDataExchange：子类化，把 Picture Control 变成 CColorWheel
+DDX_Control(pDX, IDC_COLOR_WHEEL, m_wheel);
+DDX_Control(pDX, IDC_SLIDER_VALUE, m_sliderValue);
+
+// 消息映射
+ON_MESSAGE(WM_COLORWHEEL_CHANGED, &CMyPaintDlg::OnColorWheelChanged)
+ON_WM_VSCROLL()                       // 竖向滑块发的是 WM_VSCROLL，不是 WM_HSCROLL
+
+// OnInitDialog
+m_sliderValue.SetRange(0, 100);
+m_wheel.SetColor(m_color);
+m_sliderValue.SetPos((int)((1.f - m_wheel.GetValue()) * 100));
+UpdateColorPreview();
+cpp
+LRESULT CMyPaintDlg::OnColorWheelChanged(WPARAM wParam, LPARAM)
+{
+    m_color = (COLORREF)wParam;
+    UpdateColorPreview();
+    return 0;
+}
+
+void CMyPaintDlg::OnVScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar)
+{
+    if (pScrollBar && pScrollBar->GetSafeHwnd() == m_sliderValue.GetSafeHwnd()) {
+        // 竖向滑块顶部是最小值，取反后变成"上亮下暗"，更符合直觉
+        m_wheel.SetValue(1.f - m_sliderValue.GetPos() / 100.f);
+        m_color = m_wheel.GetColor();
+        UpdateColorPreview();
+    }
+    CDialogEx::OnVScroll(nSBCode, nPos, pScrollBar);
+}
+
+void CMyPaintDlg::UpdateColorPreview()
+{
+    m_previewBrush.DeleteObject();
+    m_previewBrush.CreateSolidBrush(m_color);
+    GetDlgItem(IDC_COLOR_PREVIEW)->Invalidate();
+
+    CString hex;
+    hex.Format(_T("#%02X%02X%02X"), GetRValue(m_color), GetGValue(m_color), GetBValue(m_color));
+    SetDlgItemText(IDC_EDIT_HEX, hex);
+}
+
+4. 预览块的颜色：在原来的 OnCtlColor 最前面加一个分支。
+
+cpp
+if (pWnd->GetDlgCtrlID() == IDC_COLOR_PREVIEW)
+    return m_previewBrush;
+
+5. 和预设色板同步：点预设色块时，除了改 m_color，还要同步色环和滑块：
+
+cpp
+m_wheel.SetColor(m_color);
+m_sliderValue.SetPos((int)((1.f - m_wheel.GetValue()) * 100));
+UpdateColorPreview();
+五、几个容易踩的坑
+新文件要从解决方案资源管理器添加，ColorWheel.cpp 第一行必须是 #include "pch.h"，否则会报预编译头错误。
+Notify 没开，色环会点不动。这是最常见的问题。
+竖向滑块发的是 WM_VSCROLL。如果写进 OnHScroll，会没有任何反应。
+不要在 OnPaint 里逐像素现算。拖动选色时每帧都会重算 2 万个像素，会卡。上面的写法只在亮度变化时才重建缓存，拖动圆圈只是贴图加画一个小圈。
+CImage 默认生成的是自下而上的位图，用 GetPixelAddress(x, y) 取地址就不用管方向。直接用 GetBits() 加偏移的话很容易把图画反。
+六、和奶油风搭配
+色环本身是全饱和的彩虹色，放在奶油色界面里会比较跳。建议把它放进一个圆角卡片里（浅杏色边框），下面紧跟一排预设色块：日常用预设色，色环负责"更多颜色"。
+如果工具栏放不下，可以把色环单独做成一个弹出对话框 CColorPickerDlg（新建一个对话框资源），里面放色环、亮度滑块、预览块和确定/取消按钮，替换掉原来的 CColorDialog。CColorWheel 这个类不用改，直接复用。
+想更精致的话，可以把亮度滑块换成自己画的竖向渐变条（上面是当前色相的最亮色，下面是黑色），做法和色环一样：继承 CStatic，在 OnPaint 里用 GDI+ 的 LinearGradientBrush 画。
+
+另一种常见布局：外圈是色相环，中间放一个 S/V 方块（Krita、很多绘画软件都是这样），这样不需要单独的亮度滑块。在 CColorWheel 的基础上改两处就行：RebuildCache 里同时画圆环和方块；OnLButtonDown 先判断点在环上还是方块里，拖动时只改 H，或者只改 S/V。代码量大约多一半，效果更像专业绘画软件。
