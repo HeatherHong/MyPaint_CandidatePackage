@@ -1,0 +1,2 @@
+# MyPaint_CandidatePackage
+CandidatePackage
